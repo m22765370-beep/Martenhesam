@@ -1,0 +1,130 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "debug = قابل نصب روی گوشی (امضای خودکار) | release = بدون امضا"
+        required: true
+        default: debug
+        type: choice
+        options:
+          - debug
+          - release
+      zip_path:
+        description: "مسیر فایل زیپ بازی داخل ریپو"
+        required: true
+        default: nima-tekido-v1_4-build.zip
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MODE: ${{ inputs.mode }}
+      ZIP_PATH: ${{ inputs.zip_path }}
+
+    steps:
+      - name: گرفتن کد از ریپو
+        uses: actions/checkout@v4
+
+      - name: باز کردن خودکار فایل زیپ بازی
+        run: |
+          if [ ! -f "$ZIP_PATH" ]; then
+            echo "فایل زیپ پیدا نشد: $ZIP_PATH"
+            echo "زیپ بازی را در ریشهٔ ریپو آپلود کنید و نام آن را در ورودی zip_path بنویسید."
+            exit 1
+          fi
+          unzip -o -q "$ZIP_PATH"
+          test -f www/index.html || { echo "www/index.html داخل زیپ پیدا نشد"; exit 1; }
+          test -f capacitor.config.json || { echo "capacitor.config.json داخل زیپ پیدا نشد"; exit 1; }
+          test -f version.json || { echo "version.json داخل زیپ پیدا نشد"; exit 1; }
+          ls -la
+
+      - name: نصب Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: نصب JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: نصب Capacitor
+        run: |
+          [ -f package.json ] || npm init -y
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+      - name: ساخت پروژهٔ اندروید
+        run: |
+          [ -d android ] || npx cap add android
+
+      - name: کپی بازی داخل پروژهٔ اندروید
+        run: npx cap copy android
+
+      - name: تنظیم نسخه و کنترل نام بسته
+        run: |
+          python3 <<'PY'
+          import json, re, sys, os
+          v = json.load(open("version.json", encoding="utf-8"))
+          vc, vn = str(v["versionCode"]), str(v["versionName"])
+          app_id = v.get("appId", "com.imatekido2.app2")
+          cfg = json.load(open("capacitor.config.json", encoding="utf-8"))
+          if cfg.get("appId") != app_id:
+              sys.exit(f"appId در capacitor.config.json باید {app_id} باشد")
+          p = "android/app/build.gradle"
+          s = open(p, encoding="utf-8").read()
+          s, n1 = re.subn(r"versionCode\s+\d+", f"versionCode {vc}", s)
+          s, n2 = re.subn(r'versionName\s+"[^"]*"', f'versionName "{vn}"', s)
+          m = re.search(r'applicationId\s+"([^"]+)"', s)
+          if n1 != 1 or n2 != 1:
+              sys.exit("versionCode یا versionName در build.gradle پیدا نشد")
+          if not m or m.group(1) != app_id:
+              sys.exit(f"applicationId باید {app_id} باشد، ولی {m and m.group(1)} است")
+          open(p, "w", encoding="utf-8").write(s)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"VN={vn}\nVC={vc}\n")
+          print(f"نسخه: versionCode={vc} versionName={vn} applicationId={app_id}")
+          PY
+
+      - name: بیلد APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          if [ "$MODE" = "release" ]; then
+            ./gradlew --no-daemon assembleRelease
+          else
+            ./gradlew --no-daemon assembleDebug
+          fi
+
+      - name: آماده‌سازی فایل APK
+        run: |
+          if [ "$MODE" = "release" ]; then
+            SRC=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
+          else
+            SRC=$(ls android/app/build/outputs/apk/debug/*.apk | head -n 1)
+          fi
+          mkdir -p out
+          cp "$SRC" "out/nima-tekido-v${VN}-code${VC}-${MODE}.apk"
+          ls -la out
+
+      - name: آپلود APK در Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nima-tekido-apk-${{ inputs.mode }}
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: ساخت Release با APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: نیما تکیدو ۲ - نسخه ${{ env.VN }} (کد ${{ env.VC }}) - ${{ inputs.mode }}
+          files: out/*.apk
+          prerelease: ${{ inputs.mode == 'debug' }}
