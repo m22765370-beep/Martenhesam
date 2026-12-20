@@ -1,4 +1,3 @@
-
 name: Build APK
 
 on:
@@ -34,7 +33,7 @@ jobs:
         with:
           lfs: true
 
-      # هر فایل واقعی با ساختار ZIP را پیدا می‌کند؛ اسم و پسوند مهم نیست.
+      # پیدا کردن فایل ZIP پروژه
       - name: Find ZIP archive
         id: archive
         shell: bash
@@ -96,7 +95,7 @@ jobs:
               f.write(f"path={selected}\n")
           PY
 
-      # استخراج امن ZIP و پیدا کردن پوشه اصلی پروژه
+      # استخراج امن ZIP و پیدا کردن پروژه
       - name: Extract ZIP and locate project
         id: project
         env:
@@ -248,10 +247,13 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # اصلاح خطای قبلی Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
-      # package.json قبلی را حفظ می‌کند و فقط در صورت نبودن می‌سازد.
+      # نصب Capacitor
       - name: Install Capacitor
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
@@ -261,7 +263,7 @@ jobs:
 
           npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
 
-      # اگر Android قبلاً ساخته شده باشد، دوباره cap add اجرا نمی‌شود.
+      # آماده‌سازی Android
       - name: Prepare Android platform
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
@@ -271,6 +273,7 @@ jobs:
 
           npx cap sync android
 
+      # تنظیم نسخه برنامه
       - name: Set version in Gradle
         working-directory: ${{ steps.project.outputs.dir }}
         env:
@@ -324,6 +327,7 @@ jobs:
           print("نسخه برنامه تنظیم شد.")
           PY
 
+      # ساخت APK دیباگ
       - name: Build Debug APK
         if: env.MODE == 'debug'
         working-directory: ${{ steps.project.outputs.dir }}/android
@@ -331,6 +335,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
+      # ساخت APK ریلیز
       - name: Build Release APK
         if: env.MODE == 'release'
         working-directory: ${{ steps.project.outputs.dir }}/android
@@ -338,7 +343,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-      # امضا فقط وقتی انجام می‌شود که تمام Secrets لازم موجود باشند.
+      # امضای نسخه ریلیز در صورت وجود Secrets
       - name: Sign Release APK
         if: env.MODE == 'release'
         working-directory: ${{ steps.project.outputs.dir }}
@@ -384,6 +389,7 @@ jobs:
 
           rm -f release.keystore "$REL_DIR/app-release-aligned.apk"
 
+      # آماده‌سازی فایل خروجی
       - name: Prepare APK artifact
         working-directory: ${{ steps.project.outputs.dir }}
         env:
@@ -417,6 +423,7 @@ jobs:
           echo "APK آماده شد:"
           ls -lh "dist/$OUT"
 
+      # ارسال APK به بخش Artifacts
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
@@ -424,4 +431,3 @@ jobs:
           path: ${{ steps.project.outputs.dir }}/dist/*.apk
           if-no-files-found: error
           retention-days: 30
-          
