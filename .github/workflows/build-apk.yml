@@ -1,10 +1,15 @@
+
 name: Build APK
 
 on:
+  push:
+    branches:
+      - main
+
   workflow_dispatch:
     inputs:
       mode:
-        description: "debug = قابل نصب روی گوشی | release = بدون امضا (یا امضاشده اگر Secrets تنظیم باشد)"
+        description: "نوع خروجی"
         required: true
         default: debug
         type: choice
@@ -12,30 +17,225 @@ on:
           - debug
           - release
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+    env:
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'debug' }}
 
-      - name: Read version.json
-        id: ver
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      # هر فایل واقعی با ساختار ZIP را پیدا می‌کند؛ اسم و پسوند مهم نیست.
+      - name: Find ZIP archive
+        id: archive
+        shell: bash
         run: |
-          VCODE=$(jq -r '.versionCode' version.json)
-          VNAME=$(jq -r '.versionName' version.json)
-          APPID=$(jq -r '.appId' version.json)
-          CAPID=$(jq -r '.appId' capacitor.config.json)
-          echo "code=$VCODE" >> "$GITHUB_OUTPUT"
-          echo "name=$VNAME" >> "$GITHUB_OUTPUT"
-          echo "appid=$APPID" >> "$GITHUB_OUTPUT"
-          echo "versionCode=$VCODE versionName=$VNAME appId=$APPID"
-          if [ "$APPID" != "com.imatekido2.app2" ] || [ "$CAPID" != "com.imatekido2.app2" ]; then
-            echo "::error::appId باید com.imatekido2.app2 باشد (version.json: $APPID | capacitor.config.json: $CAPID)"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          ignored = {
+              ".jar", ".apk", ".aab",
+              ".docx", ".xlsx", ".pptx",
+              ".odt", ".ods", ".epub"
+          }
+
+          files = subprocess.check_output(
+              ["git", "ls-files", "-z"]
+          ).split(b"\0")
+
+          found = []
+
+          for raw in files:
+              if not raw:
+                  continue
+
+              name = os.fsdecode(raw)
+              path = Path(name)
+
+              if not path.is_file():
+                  continue
+
+              if path.suffix.lower() in ignored:
+                  continue
+
+              try:
+                  if zipfile.is_zipfile(path):
+                      found.append(name)
+              except OSError:
+                  pass
+
+          if len(found) == 0:
+              raise SystemExit(
+                  "هیچ فایل ZIP معتبری در مخزن پیدا نشد."
+              )
+
+          if len(found) > 1:
+              print("چند فایل ZIP پیدا شد:")
+              for item in found:
+                  print(" -", item)
+              raise SystemExit(
+                  "لطفاً فقط یک فایل ZIP پروژه در مخزن نگه دار."
+              )
+
+          selected = found[0]
+          print("ZIP پیدا شد:", selected)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"path={selected}\n")
+          PY
+
+      # استخراج امن ZIP و پیدا کردن پوشه اصلی پروژه
+      - name: Extract ZIP and locate project
+        id: project
+        env:
+          ZIP_PATH: ${{ steps.archive.outputs.path }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import stat
+          import shutil
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          zip_path = workspace / os.environ["ZIP_PATH"]
+          extract_dir = workspace / "_zip_source"
+
+          if extract_dir.exists():
+              shutil.rmtree(extract_dir)
+
+          extract_dir.mkdir(parents=True)
+
+          with zipfile.ZipFile(zip_path) as archive:
+              for item in archive.infolist():
+                  name = item.filename.replace("\\", "/")
+                  member = PurePosixPath(name)
+
+                  if member.is_absolute() or ".." in member.parts:
+                      raise SystemExit(
+                          f"مسیر ناامن داخل ZIP: {name}"
+                      )
+
+                  if member.parts and ":" in member.parts[0]:
+                      raise SystemExit(
+                          f"مسیر غیرمجاز داخل ZIP: {name}"
+                      )
+
+                  mode = (item.external_attr >> 16) & 0o170000
+                  if mode == stat.S_IFLNK:
+                      raise SystemExit(
+                          f"لینک نمادین داخل ZIP مجاز نیست: {name}"
+                      )
+
+                  target = extract_dir.joinpath(*member.parts)
+
+                  if extract_dir.resolve() not in target.resolve().parents \
+                     and target.resolve() != extract_dir.resolve():
+                      raise SystemExit(
+                          f"مسیر خروج از پوشه استخراج: {name}"
+                      )
+
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with archive.open(item) as source:
+                          with target.open("wb") as output:
+                              shutil.copyfileobj(source, output)
+
+          projects = []
+
+          for config_file in extract_dir.rglob("capacitor.config.json"):
+              folder = config_file.parent
+              version_file = folder / "version.json"
+
+              if not version_file.is_file():
+                  continue
+
+              try:
+                  config = json.loads(config_file.read_text(encoding="utf-8"))
+                  version = json.loads(version_file.read_text(encoding="utf-8"))
+              except Exception as error:
+                  raise SystemExit(
+                      f"خواندن تنظیمات پروژه ناموفق بود: {error}"
+                  )
+
+              web_dir = Path(config.get("webDir", "www"))
+
+              if web_dir.is_absolute() or ".." in web_dir.parts:
+                  raise SystemExit("مسیر webDir در تنظیمات نامعتبر است.")
+
+              if not (folder / web_dir / "index.html").is_file():
+                  continue
+
+              projects.append((folder, config, version))
+
+          if len(projects) == 0:
+              raise SystemExit(
+                  "پروژه پیدا نشد. داخل ZIP باید این فایل‌ها کنار هم باشند: "
+                  "capacitor.config.json و version.json، "
+                  "همراه با index.html در پوشه webDir."
+              )
+
+          if len(projects) > 1:
+              print("چند پروژه داخل ZIP پیدا شد:")
+              for folder, _, _ in projects:
+                  print(" -", folder)
+              raise SystemExit(
+                  "داخل ZIP باید فقط یک پروژه قابل ساخت وجود داشته باشد."
+              )
+
+          folder, config, version = projects[0]
+
+          expected_app_id = "com.imatekido2.app2"
+          config_app_id = config.get("appId")
+          version_app_id = version.get("appId")
+
+          if config_app_id != expected_app_id:
+              raise SystemExit(
+                  f"appId در capacitor.config.json اشتباه است: {config_app_id}"
+              )
+
+          if version_app_id != expected_app_id:
+              raise SystemExit(
+                  f"appId در version.json اشتباه است: {version_app_id}"
+              )
+
+          try:
+              version_code = int(version["versionCode"])
+              version_name = str(version["versionName"]).strip()
+          except Exception:
+              raise SystemExit(
+                  "version.json باید versionCode و versionName معتبر داشته باشد."
+              )
+
+          if version_code < 1 or not version_name:
+              raise SystemExit("شماره نسخه معتبر نیست.")
+
+          print("پروژه پیدا شد:", folder)
+          print("Version:", version_name)
+          print("Version Code:", version_code)
+          print("App ID:", expected_app_id)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"dir={folder}\n")
+              f.write(f"code={version_code}\n")
+              f.write(f"name={version_name}\n")
+          PY
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -51,81 +251,177 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
+      # package.json قبلی را حفظ می‌کند و فقط در صورت نبودن می‌سازد.
       - name: Install Capacitor
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          npm init -y
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+
           npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
 
-      - name: Add Android platform
+      # اگر Android قبلاً ساخته شده باشد، دوباره cap add اجرا نمی‌شود.
+      - name: Prepare Android platform
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          npx cap add android
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
           npx cap sync android
 
       - name: Set version in Gradle
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          VERSION_CODE: ${{ steps.project.outputs.code }}
+          VERSION_NAME: ${{ steps.project.outputs.name }}
         run: |
-          GRADLE=android/app/build.gradle
-          sed -i "s/versionCode [0-9]*/versionCode ${{ steps.ver.outputs.code }}/" $GRADLE
-          sed -i "s/versionName \"[^\"]*\"/versionName \"${{ steps.ver.outputs.name }}\"/" $GRADLE
-          grep -E "applicationId|versionCode|versionName" $GRADLE
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
 
-      - name: Verify applicationId
-        run: |
-          if ! grep -q 'applicationId "com.imatekido2.app2"' android/app/build.gradle; then
-            echo "::error::applicationId در build.gradle درست نیست"
-            exit 1
-          fi
+          candidates = [
+              Path("android/app/build.gradle"),
+              Path("android/app/build.gradle.kts")
+          ]
 
-      - name: Build debug APK
-        if: ${{ inputs.mode == 'debug' }}
-        working-directory: android
+          gradle = next((p for p in candidates if p.is_file()), None)
+
+          if gradle is None:
+              raise SystemExit("فایل Gradle برنامه پیدا نشد.")
+
+          content = gradle.read_text(encoding="utf-8")
+
+          content, code_count = re.subn(
+              r'(?m)^(\s*versionCode\s*=?\s*)\d+',
+              lambda m: m.group(1) + os.environ["VERSION_CODE"],
+              content,
+              count=1
+          )
+
+          content, name_count = re.subn(
+              r'(?m)^(\s*versionName\s*=?\s*)["\'][^"\']*["\']',
+              lambda m: m.group(1) + '"' + os.environ["VERSION_NAME"] + '"',
+              content,
+              count=1
+          )
+
+          if code_count != 1 or name_count != 1:
+              raise SystemExit(
+                  "تنظیم versionCode یا versionName در Gradle پیدا نشد."
+              )
+
+          expected = 'com.imatekido2.app2'
+          if not re.search(
+              r'applicationId\s*=?\s*["\']' + re.escape(expected) + r'["\']',
+              content
+          ):
+              raise SystemExit("applicationId در Gradle درست نیست.")
+
+          gradle.write_text(content, encoding="utf-8")
+          print("نسخه برنامه تنظیم شد.")
+          PY
+
+      - name: Build Debug APK
+        if: env.MODE == 'debug'
+        working-directory: ${{ steps.project.outputs.dir }}/android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: Build release APK
-        if: ${{ inputs.mode == 'release' }}
-        working-directory: android
+      - name: Build Release APK
+        if: env.MODE == 'release'
+        working-directory: ${{ steps.project.outputs.dir }}/android
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-      - name: Sign release APK (only if secrets exist)
-        if: ${{ inputs.mode == 'release' }}
+      # امضا فقط وقتی انجام می‌شود که تمام Secrets لازم موجود باشند.
+      - name: Sign Release APK
+        if: env.MODE == 'release'
+        working-directory: ${{ steps.project.outputs.dir }}
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "Secrets برای امضا تنظیم نشده؛ APK بدون امضا می‌ماند."
+          if [ -z "$KEYSTORE_B64" ] || \
+             [ -z "$KEYSTORE_PASS" ] || \
+             [ -z "$KEY_ALIAS" ] || \
+             [ -z "$KEY_PASS" ]; then
+            echo "::warning::اطلاعات امضا کامل نیست؛ APK بدون امضا باقی می‌ماند."
             exit 0
           fi
-          echo "$KEYSTORE_B64" | base64 -d > release.keystore
-          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
-          UNSIGNED=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
-          "$ANDROID_HOME/build-tools/$BT/zipalign" -f -p 4 "$UNSIGNED" aligned.apk
+
+          REL_DIR="android/app/build/outputs/apk/release"
+          UNSIGNED=$(find "$REL_DIR" -maxdepth 1 -type f -name "*.apk" ! -name "*signed*" -print -quit)
+
+          if [ -z "$UNSIGNED" ]; then
+            echo "::error::فایل Release APK پیدا نشد."
+            exit 1
+          fi
+
+          BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -1)
+
+          printf '%s' "$KEYSTORE_B64" | base64 -d > release.keystore
+
+          "$ANDROID_HOME/build-tools/$BT/zipalign" -f -p 4 \
+            "$UNSIGNED" "$REL_DIR/app-release-aligned.apk"
+
           "$ANDROID_HOME/build-tools/$BT/apksigner" sign \
             --ks release.keystore \
             --ks-pass "pass:$KEYSTORE_PASS" \
             --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:${KEY_PASS:-$KEYSTORE_PASS}" \
-            --out android/app/build/outputs/apk/release/signed.apk aligned.apk
-          rm -f "$UNSIGNED"
-          rm -f release.keystore aligned.apk
+            --key-pass "pass:$KEY_PASS" \
+            --out "$REL_DIR/app-release-signed.apk" \
+            "$REL_DIR/app-release-aligned.apk"
 
-      - name: Rename APK
+          "$ANDROID_HOME/build-tools/$BT/apksigner" verify \
+            "$REL_DIR/app-release-signed.apk"
+
+          rm -f release.keystore "$REL_DIR/app-release-aligned.apk"
+
+      - name: Prepare APK artifact
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          VERSION_CODE: ${{ steps.project.outputs.code }}
+          VERSION_NAME: ${{ steps.project.outputs.name }}
         run: |
-          OUT="nima-tekido-v${{ steps.ver.outputs.name }}-code${{ steps.ver.outputs.code }}-${{ inputs.mode }}.apk"
-          APK=$(find android/app/build/outputs/apk -name "*.apk" | head -1)
-          echo "Found: $APK"
           mkdir -p dist
+
+          if [ "$MODE" = "debug" ]; then
+            APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          else
+            SIGNED="android/app/build/outputs/apk/release/app-release-signed.apk"
+
+            if [ -f "$SIGNED" ]; then
+              APK="$SIGNED"
+            else
+              APK=$(find android/app/build/outputs/apk/release \
+                -maxdepth 1 -type f -name "*.apk" ! -name "*aligned*" \
+                ! -name "*signed*" -print -quit)
+            fi
+          fi
+
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::فایل APK خروجی پیدا نشد."
+            exit 1
+          fi
+
+          OUT="nima-tekido-v${VERSION_NAME}-code${VERSION_CODE}-${MODE}.apk"
           cp "$APK" "dist/$OUT"
-          ls -lh dist
+
+          echo "APK آماده شد:"
+          ls -lh "dist/$OUT"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: nima-tekido-v${{ steps.ver.outputs.name }}-code${{ steps.ver.outputs.code }}-${{ inputs.mode }}
-          path: dist/*.apk
+          name: nima-tekido-${{ steps.project.outputs.name }}-${{ env.MODE }}
+          path: ${{ steps.project.outputs.dir }}/dist/*.apk
           if-no-files-found: error
+          retention-days: 30
+          
